@@ -1,0 +1,316 @@
+<head>
+    <meta charset="UTF-8">
+    <title>SOC Dashboard</title>
+
+    <link rel="stylesheet" href="/static/style.css">
+
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Syne:wght@400;600;700&display=swap" rel="stylesheet">
+</head>
+
+<body>
+
+<div class="sidebar">
+    <div class="logo">
+        <div class="logo-icon">
+            <span class="dot"></span>
+            <span class="line"></span>
+        </div>
+        <span class="logo-text">SOC<strong>Analyzer</strong></span>
+    </div>
+
+    <nav>
+        <a class="nav-item active">Dashboard</a>
+    </nav>
+</div>
+
+<div class="main">
+
+    <div class="topbar">
+        <div>
+            <h1>Threat Detection</h1>
+            <p class="sub">Dashboard</p>
+        </div>
+        <div class="time" id="clock"></div>
+    </div>
+
+    <div class="stats-row">
+
+        <div class="stat-card">
+            <div class="stat-label">Total Events</div>
+            <div class="stat-val" id="s-total">—</div>
+        </div>
+
+        <div class="stat-card danger">
+            <div class="stat-label">High Severity</div>
+            <div class="stat-val" id="s-high">—</div>
+        </div>
+
+        <div class="stat-card warning">
+            <div class="stat-label">Medium</div>
+            <div class="stat-val" id="s-med">—</div>
+        </div>
+
+        <div class="stat-card success">
+            <div class="stat-label">Low</div>
+            <div class="stat-val" id="s-low">—</div>
+        </div>
+
+        <div class="stat-card info">
+            <div class="stat-label">Unique IPs</div>
+            <div class="stat-val" id="s-ips">—</div>
+        </div>
+
+    </div>
+
+    <div class="grid">
+
+        <div class="panel input-panel">
+
+            <div class="panel-head">
+                <span class="panel-title">Log Input</span>
+                <span class="line-count" id="line-count">0 lines</span>
+            </div>
+
+            <textarea id="logInput" placeholder="192.168.1.10 LOGIN FAILED&#10;192.168.1.10 LOGIN FAILED&#10;192.168.1.10 LOGIN FAILED&#10;192.168.1.10 LOGIN SUCCESS&#10;45.33.21.9 port 22&#10;45.33.21.9 port 80&#10;45.33.21.9 port 443"></textarea>
+
+            <button onclick="analyze()">Run Analysis</button>
+            <button class="clear-btn" onclick="clearAll()">Clear</button>
+
+        </div>
+
+        <div class="panel">
+
+            <div class="panel-head">
+                <span class="panel-title">Threat Alerts</span>
+                <span class="alert-badge" id="alert-count">0</span>
+            </div>
+
+            <div class="alerts-list" id="alertsList">
+                <div class="empty-state">No analysis yet</div>
+            </div>
+
+        </div>
+
+        <div class="panel full-width">
+
+            <div class="panel-head">
+                <span class="panel-title">Live Log Stream</span>
+                <span class="line-count" id="parsed-count">—</span>
+            </div>
+
+            <div class="log-stream" id="logStream">
+                <div class="empty-state">Log stream will appear here after analysis</div>
+            </div>
+
+        </div>
+
+    </div>
+</div>
+
+</body>
+<script>
+    // Clock
+    function updateClock() {
+        const now = new Date();
+        document.getElementById('clock').textContent = now.toLocaleTimeString('en-GB');
+    }
+    setInterval(updateClock, 1000);
+    updateClock();
+
+    // Line counter
+    document.getElementById('logInput').addEventListener('input', function() {
+        const lines = this.value.split('\n').filter(l => l.trim()).length;
+        document.getElementById('line-count').textContent = lines + ' lines';
+    });
+
+    // ⏱️ GET REAL TIME
+    function getCurrentTime() {
+        const now = new Date();
+        return now.toTimeString().split(' ')[0];
+    }
+
+    // 📦 PARSE LOGS (FIXED)
+    function parseLogs(raw) {
+        return raw.split('\n').filter(l => l.trim()).map(line => {
+
+            const ipM = line.match(/\d+\.\d+\.\d+\.\d+/);
+            const eventM = line.split('→')[1];
+
+            let event = 'unknown';
+
+            if (eventM) {
+                const e = eventM.trim().toUpperCase();
+
+                if (e.includes('LOGIN_FAILED')) event = 'login_failed';
+                else if (e.includes('LOGIN_SUCCESS')) event = 'login_success';
+                else if (e.includes('CONNECTION')) event = 'connection';
+                else if (e.includes('PORT_SCAN')) event = 'port_scan';
+                else event = e.toLowerCase();
+            }
+
+            return {
+                raw: line,
+                time: getCurrentTime(),
+                severity: 'INFO',
+                ip: ipM ? ipM[0] : null,
+                event
+            };
+        });
+    }
+
+    // 🔥 DETECTORS
+    function detectBruteforce(logs) {
+        const counts = {};
+        logs.forEach(l => {
+            if (l.event === 'login_failed' && l.ip) {
+                counts[l.ip] = (counts[l.ip] || 0) + 1;
+            }
+        });
+
+        return Object.entries(counts)
+            .filter(([, c]) => c >= 3)
+            .map(([ip, c]) => ({
+                type: 'BRUTE_FORCE',
+                ip,
+                severity: 'HIGH',
+                message: `${c} failed login attempts detected`
+            }));
+    }
+
+    function detectIPRep(logs) {
+        const seen = new Set();
+
+        return logs.filter(l =>
+            l.ip &&
+            !l.ip.startsWith('192.168') &&
+            !seen.has(l.ip) &&
+            seen.add(l.ip)
+        ).map(l => ({
+            type: 'EXTERNAL_IP',
+            ip: l.ip,
+            severity: 'LOW',
+            message: 'Activity from external IP address'
+        }));
+    }
+
+    function detectPortScan(logs) {
+        const ports = {};
+
+        logs.forEach(l => {
+            if (l.event === 'connection' && l.ip && l.port) {
+                ports[l.ip] = ports[l.ip] || new Set();
+                ports[l.ip].add(l.port);
+            }
+        });
+
+        return Object.entries(ports)
+            .filter(([, s]) => s.size >= 3)
+            .map(([ip, s]) => ({
+                type: 'PORT_SCAN',
+                ip,
+                severity: 'MEDIUM',
+                message: `Scanned ${s.size} different ports`
+            }));
+    }
+
+    function detectSuccessAfterFail(logs) {
+        const alerts = [];
+
+        for (let i = 1; i < logs.length; i++) {
+            if (
+                logs[i].ip === logs[i - 1].ip &&
+                logs[i].event === 'login_success' &&
+                logs[i - 1].event === 'login_failed'
+            ) {
+                alerts.push({
+                    type: 'SUSPICIOUS_LOGIN',
+                    ip: logs[i].ip,
+                    severity: 'MEDIUM',
+                    message: 'Successful login after failed attempts'
+                });
+            }
+        }
+
+        return alerts;
+    }
+
+    // 🚀 MAIN ANALYSIS
+    function analyze() {
+        const raw = document.getElementById('logInput').value;
+        if (!raw.trim()) return;
+
+        const logs = parseLogs(raw);
+
+        const alerts = [
+            ...detectBruteforce(logs),
+            ...detectIPRep(logs),
+            ...detectPortScan(logs),
+            ...detectSuccessAfterFail(logs)
+        ];
+
+        const uniqueIPs = new Set(logs.map(l => l.ip).filter(Boolean));
+
+        document.getElementById('s-total').textContent = logs.length;
+        document.getElementById('s-high').textContent = alerts.filter(a => a.severity === 'HIGH').length;
+        document.getElementById('s-med').textContent = alerts.filter(a => a.severity === 'MEDIUM').length;
+        document.getElementById('s-low').textContent = alerts.filter(a => a.severity === 'LOW').length;
+        document.getElementById('s-ips').textContent = uniqueIPs.size;
+        document.getElementById('alert-count').textContent = alerts.length;
+        document.getElementById('parsed-count').textContent = logs.length + ' entries';
+
+        // 🧠 ALERT PANEL
+        const list = document.getElementById('alertsList');
+
+        if (alerts.length === 0) {
+            list.innerHTML = '<div class="empty-state">✓ No threats detected</div>';
+        } else {
+            list.innerHTML = alerts.map(a => `
+                <div class="alert-item ${a.severity}">
+                    <div class="alert-left">
+                        <div class="alert-type">${a.type.replace(/_/g, ' ')}</div>
+                        <div class="alert-ip">${a.ip}</div>
+                        <div class="alert-msg">${a.message}</div>
+                    </div>
+                    <span class="severity-badge ${a.severity}">${a.severity}</span>
+                </div>
+            `).join('');
+        }
+
+        // 📡 LIVE STREAM (FIXED)
+        const stream = document.getElementById('logStream');
+
+        stream.innerHTML = logs.map(l => {
+            let cls = '';
+            if (l.severity === 'CRITICAL') cls = 'critical';
+            else if (l.severity === 'WARNING') cls = 'warning';
+            else cls = 'info';
+
+            return `
+                <div class="log-line ${cls}">
+                    <span class="log-time">[${l.time}]</span>
+                    <span class="log-severity">[${l.severity}]</span>
+                    <span class="log-ip">${l.ip || 'unknown'}</span>
+                    <span class="log-arrow">→</span>
+                    <span class="log-event">${l.event.toUpperCase()}</span>
+                </div>
+            `;
+        }).join('');
+    }
+
+    // 🧹 CLEAR
+    function clearAll() {
+        document.getElementById('logInput').value = '';
+        document.getElementById('line-count').textContent = '0 lines';
+        document.getElementById('alertsList').innerHTML = '<div class="empty-state">No analysis yet</div>';
+        document.getElementById('logStream').innerHTML = '<div class="empty-state">Log stream will appear here after analysis</div>';
+
+        ['s-total','s-high','s-med','s-low','s-ips'].forEach(id =>
+            document.getElementById(id).textContent = '—'
+        );
+
+        document.getElementById('alert-count').textContent = '0';
+        document.getElementById('parsed-count').textContent = '—';
+    }
+</script>
+</body>
+</html>
